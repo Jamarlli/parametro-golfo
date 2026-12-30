@@ -25,6 +25,13 @@ from modeling_moe_engram import (
     build_morfobyte_table,
 )
 from optim import NorMuonAdamW
+from resume_utils import (
+    capture_rng_state,
+    cleanup_resume_checkpoints,
+    load_resume_checkpoint,
+    restore_rng_state,
+    save_resume_checkpoint,
+)
 
 RAIZ_REPO = Path(__file__).resolve().parents[2]
 TOKENIZADOR_OFICIAL = RAIZ_REPO / "tokenizer" / "spanislm-16k-baseline"
@@ -172,7 +179,8 @@ def save_hf_checkpoint(model: MoEEngramForCausalLM, out_dir: Path, tokenizer_dir
     (out_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg, indent=2) + "\n", encoding="utf-8")
 
 
-def _iter_rows_hf(revision: str):
+def _iter_rows_hf(revision: str, skip_rows: int = 0):
+    rem = int(skip_rows)
     for shard in range(4):
         path = hf_hub_download(
             DATASET_OFICIAL,
@@ -181,11 +189,22 @@ def _iter_rows_hf(revision: str):
             revision=revision,
         )
         pf = pq.ParquetFile(path)
-        for batch in pf.iter_batches(batch_size=1024, columns=["tokens"]):
-            col = batch.column("tokens")
-            flat = col.flatten().to_numpy(zero_copy_only=False)
+        n_shard = pf.metadata.num_rows
+        if rem >= n_shard:
+            rem -= n_shard
+            continue
+        for rg in range(pf.num_row_groups):
+            n_rg = pf.metadata.row_group(rg).num_rows
+            if rem >= n_rg:
+                rem -= n_rg
+                continue
+            tbl = pf.read_row_group(rg, columns=["tokens"])
+            col = tbl.column("tokens")
+            flat = col.combine_chunks().flatten().to_numpy(zero_copy_only=False)
             arr = flat.reshape(len(col), -1)
-            for row in arr:
+            start_idx = rem
+            rem = 0
+            for row in arr[start_idx:]:
                 yield np.asarray(row[: CTX_LEN + 1], dtype=np.int64)
 
 
@@ -206,6 +225,9 @@ def parse_args(argv=None):
     ap.add_argument("--salida", type=Path, required=True)
     ap.add_argument("--tokenizador", type=Path, default=TOKENIZADOR_OFICIAL)
     ap.add_argument("--sin-checkpoints", action="store_true")
+    ap.add_argument("--reanudar", action="store_true", help="Reanuda desde el último checkpoint de reanudación")
+    ap.add_argument("--guardar-cada-seg", type=int, default=900, help="Intervalo en segundos para checkpoint de reanudación")
+    ap.add_argument("--guardar-cada-pasos", type=int, default=500, help="Intervalo en pasos para checkpoint de reanudación")
     return ap.parse_args(argv)
 
 
@@ -260,22 +282,66 @@ def main(argv=None):
 
     args.salida.mkdir(parents=True, exist_ok=True)
     log_path = args.salida / "log.jsonl"
-    row_iter = _iter_rows_hf(REVISION_DATOS)
+
+    start_step = 0
+    elapsed_prev = 0.0
+    losses_tail: list[float] = []
+    resume_state, resume_path = load_resume_checkpoint(args.salida)
+    if resume_state is not None:
+        if resume_state.get("full_steps") != full_steps or resume_state.get("batch_rows") != args.batch_rows:
+            raise ValueError(
+                f"Checkpoint de reanudación incompatible en {resume_path}: "
+                f"full_steps={resume_state.get('full_steps')} vs {full_steps}"
+            )
+        model.load_state_dict(resume_state["model"], strict=True)
+        opt.load_state_dict(resume_state["opt"])
+        start_step = int(resume_state["step"])
+        elapsed_prev = float(resume_state.get("elapsed_s", 0.0))
+        losses_tail = list(resume_state.get("losses_tail", []))[-50:]
+        restore_rng_state(resume_state.get("rng"))
+        print(
+            f"[reanudar] retomando desde paso {start_step}/{total_steps} "
+            f"({resume_path.name}, elapsed={elapsed_prev/60:.1f} min)",
+            flush=True,
+        )
+    elif args.reanudar:
+        print("[reanudar] no se encontró checkpoint previo; empezando desde paso 1", flush=True)
+
+    rows_consumed = start_step * args.batch_rows
+    row_iter = _iter_rows_hf(REVISION_DATOS, skip_rows=rows_consumed)
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
 
     t0 = time.perf_counter()
-    losses_tail: list[float] = []
+    last_resume_save = t0
     print(
         f"[moe-engram mode={args.ngram_mode} morfo={args.morfobyte}] device={device} "
-        f"steps={total_steps}/{full_steps} batch={args.micro_batch}x{grad_accum}={args.batch_rows} "
+        f"steps={start_step}->{total_steps}/{full_steps} batch={args.micro_batch}x{grad_accum}={args.batch_rows} "
         f"params={acct['parametros']:,} active={acct['parametros_activos']:,} "
         f"tokens={acct['tokens']:,} F_tri={acct['flops_ftri']:.3e}",
         flush=True,
     )
 
-    for step in range(1, total_steps + 1):
+    def _save_resume(cur_step: int) -> None:
+        nonlocal last_resume_save
+        payload = {
+            "step": cur_step,
+            "full_steps": full_steps,
+            "total_steps": total_steps,
+            "batch_rows": args.batch_rows,
+            "semilla": args.semilla,
+            "rows_consumed": cur_step * args.batch_rows,
+            "elapsed_s": elapsed_prev + (time.perf_counter() - t0),
+            "losses_tail": list(losses_tail),
+            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "opt": opt.state_dict(),
+            "rng": capture_rng_state(),
+        }
+        save_resume_checkpoint(args.salida, payload)
+        last_resume_save = time.perf_counter()
+
+    for step in range(start_step + 1, total_steps + 1):
         lr_scale = cosine_lr_scale(step - 1, full_steps, warmup_steps, 0.1)
         opt.set_lr_scale(lr_scale)
         step_loss = 0.0
@@ -308,7 +374,7 @@ def main(argv=None):
             losses_tail.pop(0)
 
         if step == 1 or step % 50 == 0 or step == total_steps:
-            elapsed = time.perf_counter() - t0
+            elapsed = elapsed_prev + (time.perf_counter() - t0)
             tok_s = (step * args.batch_rows * CTX_LEN) / max(elapsed, 1e-6)
             rec = {
                 "step": step,
@@ -326,12 +392,27 @@ def main(argv=None):
                 flush=True,
             )
 
+        saved_cut = False
         if not args.sin_checkpoints and step in milestone_map:
             ck = milestone_map[step]
             save_hf_checkpoint(model, args.salida / ck, args.tokenizador)
             print(f"  guardado {args.salida / ck}", flush=True)
+            saved_cut = True
 
-    elapsed_s = time.perf_counter() - t0
+        need_resume = (
+            not args.sin_checkpoints
+            and step < total_steps
+            and (
+                saved_cut
+                or (args.guardar_cada_pasos > 0 and step % args.guardar_cada_pasos == 0)
+                or (args.guardar_cada_seg > 0 and (time.perf_counter() - last_resume_save) >= args.guardar_cada_seg)
+            )
+        )
+        if need_resume:
+            _save_resume(step)
+            print(f"  [resume] checkpoint guardado en paso {step}", flush=True)
+
+    elapsed_s = elapsed_prev + (time.perf_counter() - t0)
     vram_gb = torch.cuda.max_memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
     resumen = {
         "modelo": f"moe-engram-{args.ngram_mode}" + ("-morfobyte" if args.morfobyte else ""),
@@ -342,8 +423,8 @@ def main(argv=None):
         "revision": REVISION_DATOS,
         "pasos": total_steps,
         "pasos_completos": full_steps,
-        "loss_final": round(losses_tail[-1], 6),
-        "loss_ma50": round(sum(losses_tail) / len(losses_tail), 6),
+        "loss_final": round(losses_tail[-1], 6) if losses_tail else 0.0,
+        "loss_ma50": round(sum(losses_tail) / len(losses_tail), 6) if losses_tail else 0.0,
         "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "horas_gpu": round(elapsed_s / 3600.0, 6),
         "tokens_por_s": round(acct["tokens"] / max(elapsed_s, 1e-6), 1),
@@ -351,6 +432,7 @@ def main(argv=None):
         **acct,
     }
     (args.salida / "resumen.json").write_text(json.dumps(resumen, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    cleanup_resume_checkpoints(args.salida)
     print(f"Resumen escrito en {args.salida / 'resumen.json'}", flush=True)
 
 

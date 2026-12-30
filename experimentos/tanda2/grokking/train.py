@@ -200,26 +200,52 @@ def main():
     saved_cuts = set()
     blocks_executed_total, blocks_dropped_total = 0, 0
     resume = out / "resume.pt"
-    if resume.exists():
-        state = torch.load(resume, map_location="cpu", weights_only=True)
-        assert state["budget_flops"] == budget_flops, "el resume.pt es de otro presupuesto; usa otra carpeta"
-        assert state.get("run") == run, f"el resume.pt es de {state.get('run')}, no de {run}; usa otra carpeta"
-        net.load_state_dict(state["model"])
-        opt.load_state_dict(state["opt"])
-        if "scaler" in state:
-            scaler.load_state_dict(state["scaler"])
-        step = state["step"]
-        elapsed = state["elapsed"]
-        flops_ejecutados = state["flops_ejecutados"]
-        saved_cuts = set(state.get("saved_cuts", []))
-        blocks_executed_total = state.get("blocks_executed_total", 0)
-        blocks_dropped_total = state.get("blocks_dropped_total", 0)
+    resume_prev = out / "resume.prev.pt"
+    for cand in (resume, resume_prev):
+        if not cand.exists():
+            continue
+        try:
+            state = torch.load(cand, map_location="cpu", weights_only=False)
+            assert state["budget_flops"] == budget_flops, "el resume.pt es de otro presupuesto; usa otra carpeta"
+            assert state.get("run") == run, f"el resume.pt es de {state.get('run')}, no de {run}; usa otra carpeta"
+            net.load_state_dict(state["model"])
+            opt.load_state_dict(state["opt"])
+            if "scaler" in state:
+                scaler.load_state_dict(state["scaler"])
+            step = state["step"]
+            elapsed = state["elapsed"]
+            flops_ejecutados = state["flops_ejecutados"]
+            saved_cuts = set(state.get("saved_cuts", []))
+            blocks_executed_total = state.get("blocks_executed_total", 0)
+            blocks_dropped_total = state.get("blocks_dropped_total", 0)
+            if "torch_rng" in state:
+                torch.set_rng_state(state["torch_rng"].cpu())
+            if torch.cuda.is_available() and state.get("cuda_rng"):
+                torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda_rng"]])
+            print(f"[reanudar] retomado desde {cand.name} paso={step}", flush=True)
+            break
+        except Exception as exc:
+            print(f"[AVISO] fallo al cargar {cand.name}: {exc}", flush=True)
+
+    def _save_resume_rot():
+        tmp = out / "resume.tmp.pt"
+        torch.save({
+            "model": net.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(),
+            "step": step, "flops_ejecutados": flops_ejecutados, "budget_flops": budget_flops,
+            "saved_cuts": sorted(saved_cuts), "blocks_executed_total": blocks_executed_total,
+            "blocks_dropped_total": blocks_dropped_total, "run": run, "elapsed": elapsed + time.time() - t0,
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }, tmp)
+        if resume.exists():
+            os.replace(resume, resume_prev)
+        os.replace(tmp, resume)
 
     fractions = (1.00,) if args.solo_checkpoint_final else CHECKPOINTS
     cut_targets = [(round(f * 100), int(round(budget_flops * f))) for f in fractions]
 
     log = open(out / "log.jsonl" if main_rank else os.devnull, "a")
-    t0 = mark = time.time()
+    t0 = mark = last_resume_t = time.time()
     window = torch.zeros((), device="cuda")
     steps_in_window, blocks_in_window = 0, 0
     drop_gen = torch.Generator(device="cpu")
@@ -300,13 +326,13 @@ def main():
             for pct in to_save:
                 save_hf(net, out / f"ck_{pct:03d}")
                 saved_cuts.add(pct)
-                torch.save({
-                    "model": net.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(),
-                    "step": step, "flops_ejecutados": flops_ejecutados, "budget_flops": budget_flops,
-                    "saved_cuts": sorted(saved_cuts), "blocks_executed_total": blocks_executed_total,
-                    "blocks_dropped_total": blocks_dropped_total, "run": run, "elapsed": elapsed + time.time() - t0,
-                }, resume)
+                _save_resume_rot()
+                last_resume_t = time.time()
                 print(f"checkpoint ck_{pct:03d} tokens={step * BATCH * CTX} flops={flops_ejecutados}", flush=True)
+            if not finished and (time.time() - last_resume_t) >= 900:
+                _save_resume_rot()
+                last_resume_t = time.time()
+                print(f"[resume] guardado periódico paso={step}", flush=True)
 
     if main_rank:
         seconds = elapsed + time.time() - t0

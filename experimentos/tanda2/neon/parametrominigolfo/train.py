@@ -149,6 +149,7 @@ def save_model(net, path, mixed):
 
 def save_state(path, net, opts, signature, step, elapsed):
     tmp = path.with_suffix(".tmp")
+    prev = path.with_name(path.stem + ".prev" + path.suffix)
     torch.save(
         {
             "model": net.state_dict(),
@@ -156,20 +157,39 @@ def save_state(path, net, opts, signature, step, elapsed):
             "signature": signature,
             "step": step,
             "elapsed": elapsed,
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
         },
         tmp,
     )
+    if path.exists():
+        path.replace(prev)
     tmp.replace(path)
 
 
 def restore(path, net, opts, signature):
-    state = torch.load(path, weights_only=True, map_location="cpu")
-    if state["signature"] != signature:
-        raise ValueError("La configuración, los datos o el código han cambiado desde el guardado")
-    net.load_state_dict(state["model"])
-    for opt, saved in zip(opts, state["opts"], strict=True):
-        opt.load_state_dict(saved)
-    return state["step"], state["elapsed"]
+    prev = path.with_name(path.stem + ".prev" + path.suffix)
+    last_exc = None
+    for cand in (path, prev):
+        if not cand.exists():
+            continue
+        try:
+            state = torch.load(cand, weights_only=False, map_location="cpu")
+            if state["signature"] != signature:
+                raise ValueError("La configuración, los datos o el código han cambiado desde el guardado")
+            net.load_state_dict(state["model"])
+            for opt, saved in zip(opts, state["opts"], strict=True):
+                opt.load_state_dict(saved)
+            if "torch_rng" in state:
+                torch.set_rng_state(state["torch_rng"].cpu())
+            if torch.cuda.is_available() and state.get("cuda_rng"):
+                torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda_rng"]])
+            print(f"[reanudar] retomado desde {cand.name} paso={state['step']}", flush=True)
+            return state["step"], state["elapsed"]
+        except Exception as exc:
+            last_exc = exc
+            print(f"[AVISO] fallo al cargar {cand.name}: {exc}", flush=True)
+    raise last_exc
 
 
 def train_batch(net, opts, batch, step, progress, criterion):
@@ -369,7 +389,7 @@ def main():
         criterion = torch.compile(criterion)
     (out / "plan.json").write_text(json.dumps(summary, indent=2) + "\n")
     torch.cuda.synchronize()
-    begin = mark = time.monotonic()
+    begin = mark = last_resume_t = time.monotonic()
     stats = torch.zeros(2, device="cuda")
     last = start
     log_path = out / "log.jsonl"
@@ -416,6 +436,7 @@ def main():
                 name = f"ck_{step.checkpoint:03d}" if not args.pasos else "ck_smoke"
                 save_model(net, out / name, step.mixed)
                 save_state(resume, net, opts, signature, i, elapsed + time.monotonic() - begin)
+                last_resume_t = time.monotonic()
                 print("GUARDADO", name, i, flush=True)
                 if args.eval_dir and not args.pasos:
                     torch.cuda.synchronize()
@@ -429,6 +450,10 @@ def main():
                     begin += duration
                     mark += duration
                     print(f"Tiempo de evaluación de {name}: {duration:.1f} s", flush=True)
+            elif i < limit and (time.monotonic() - last_resume_t) >= 900:
+                save_state(resume, net, opts, signature, i, elapsed + time.monotonic() - begin)
+                last_resume_t = time.monotonic()
+                print(f"[resume] guardado periódico paso={i}", flush=True)
     torch.cuda.synchronize()
     total = elapsed + time.monotonic() - begin
     if args.pasos:

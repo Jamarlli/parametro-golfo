@@ -205,3 +205,31 @@ class NorMuonAdamW:
         for _, p in self.batched_3d:
             total += p.size(0) * ns5_matrix_flops(p.size(1), p.size(2), self.ns_steps)
         return int(total)
+
+    def state_dict(self) -> dict:
+        return {
+            "lr_scale": float(self.lr_scale),
+            "adamw": self.adamw.state_dict(),
+            "m_paired": [t.detach().cpu() for t in self.m_paired],
+            "v_paired": [t.detach().cpu() for t in self.v_paired],
+            "m_single": [t.detach().cpu() for t in self.m_single],
+            "v_single": [t.detach().cpu() for t in self.v_single],
+            "m_3d": [t.detach().cpu() for t in self.m_3d],
+            "v_3d": [t.detach().cpu() for t in self.v_3d],
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self.set_lr_scale(float(state["lr_scale"]))
+        self.adamw.load_state_dict(state["adamw"])
+        for dst_list, src_list in (
+            (self.m_paired, state["m_paired"]),
+            (self.v_paired, state["v_paired"]),
+            (self.m_single, state["m_single"]),
+            (self.v_single, state["v_single"]),
+            (self.m_3d, state["m_3d"]),
+            (self.v_3d, state["v_3d"]),
+        ):
+            if len(dst_list) != len(src_list):
+                raise ValueError(f"Número de buffers NorMuon incompatible: {len(dst_list)} vs {len(src_list)}")
+            for dst, src in zip(dst_list, src_list):
+                dst.copy_(src.to(device=dst.device, dtype=dst.dtype))

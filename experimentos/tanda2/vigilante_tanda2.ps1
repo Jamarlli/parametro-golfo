@@ -26,6 +26,28 @@ function Write-Status([string]$msg) {
     $line | Out-File -FilePath $statusFile -Append -Encoding utf8
 }
 
+function Wait-GpuFree([int]$checks, [string]$tag) {
+    $freeStreak = 0
+    while ($true) {
+        $memRaw = (nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+        if ($memRaw) { $memRaw = $memRaw.Trim() }
+        $mem = 99999
+        if ($memRaw -match '^\d+$') { $mem = [int]$memRaw }
+        if ($mem -lt 4096) {
+            $freeStreak++
+            if ($freeStreak -eq 1) { Write-Status "GPU_FREE_${tag} mem=${mem}MiB streak=1/$checks" }
+            if ($freeStreak -ge $checks) {
+                Write-Status "GPU_READY_${tag} mem=${mem}MiB streak=$checks/$checks"
+                return
+            }
+        } else {
+            if ($freeStreak -gt 0) { Write-Status "STREAK_RESET_${tag} mem=${mem}MiB" }
+            $freeStreak = 0
+        }
+        Start-Sleep -Seconds 30
+    }
+}
+
 function Invoke-Logged([string]$cmdLine) {
     "=== CMD $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'): $cmdLine" | Out-File -FilePath $logFile -Append -Encoding utf8
     cmd /c "$cmdLine >> `"$logFile`" 2>&1"
@@ -151,9 +173,19 @@ try {
 
     foreach ($job in $jobs) {
         $name = $job.Name
+        if (Test-Path "$($job.OutDir)\resumen.json") {
+            Write-Status "SKIP_ALREADY_DONE_$name"
+            continue
+        }
         Write-Status "START_$name"
         Set-Location $job.WorkDir
         $rc = Invoke-Logged $job.TrainCmd
+        if ($rc -ne 0) {
+            Write-Status "ERROR_FIRST_TRY_$name code=$rc -> waiting GPU free for 1 automatic retry"
+            Wait-GpuFree 10 "RETRY_$name"
+            Write-Status "RETRY_START_$name"
+            $rc = Invoke-Logged $job.TrainCmd
+        }
         if ($rc -ne 0) {
             Write-Status "ERROR_TRAIN_$name code=$rc"
             continue

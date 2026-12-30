@@ -48,6 +48,43 @@ function Has-Enough-Disk([string]$tag) {
     return $true
 }
 
+function Wait-GpuFree([int]$checks, [string]$tag) {
+    # Solo nvidia-smi; nunca WSL. Cada check = 30s.
+    $freeStreak = 0
+    while ($true) {
+        $memRaw = (& $nvidiaSmi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+        if ($memRaw) { $memRaw = $memRaw.Trim() }
+        $mem = 99999
+        if ($memRaw -match '^\d+$') { $mem = [int]$memRaw }
+        if ($mem -lt 4096) {
+            $freeStreak++
+            if ($freeStreak -eq 1) { Write-Status "GPU_FREE_${tag} mem=${mem}MiB streak=1/$checks" }
+            if ($freeStreak -ge $checks) {
+                Write-Status "GPU_READY_${tag} mem=${mem}MiB streak=$checks/$checks free_gb=$(Free-GB-C)"
+                return
+            }
+        } else {
+            if ($freeStreak -gt 0) { Write-Status "STREAK_RESET_${tag} mem=${mem}MiB" }
+            $freeStreak = 0
+        }
+        Start-Sleep -Seconds 30
+    }
+}
+
+function Invoke-TrainWithRetry([string]$tag, [string]$cmdLine) {
+    $rc = Invoke-Logged $cmdLine
+    if ($rc -eq 0) { return 0 }
+    Write-Status "ERROR_FIRST_TRY_${tag} rc=$rc -> waiting GPU free for 1 automatic retry"
+    Wait-GpuFree 10 "RETRY_${tag}"
+    if (-not (Has-Enough-Disk "retry_$tag")) { return $rc }
+    Write-Status "RETRY_START_${tag}"
+    $rc2 = Invoke-Logged $cmdLine
+    if ($rc2 -ne 0) {
+        Write-Status "ERROR_AFTER_RETRY_${tag} rc=$rc2 -> skipping"
+    }
+    return $rc2
+}
+
 function Eval-Run([string]$runDir) {
     $cuts = @("010", "025", "050", "075", "100")
     foreach ($c in $cuts) {
@@ -67,41 +104,23 @@ function Eval-Run([string]$runDir) {
 
 try {
     # 1. Esperar C:\cola_torre\bloque1.hecho Y 10 minutos seguidos (20 x 30s) con GPU < 4096 MiB
-    # Solo nvidia-smi; nunca WSL.
-    $freeStreak = 0
-    while ($true) {
-        if (Test-Path $waitFile) {
-            $memRaw = (& $nvidiaSmi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
-            if ($memRaw) { $memRaw = $memRaw.Trim() }
-            $mem = 99999
-            if ($memRaw -match '^\d+$') { $mem = [int]$memRaw }
-            if ($mem -lt 4096) {
-                $freeStreak++
-                if ($freeStreak -eq 1) { Write-Status "SIGNAL_SEEN_GPU_FREE mem=${mem}MiB streak=1/20" }
-                if ($freeStreak -ge 20) {
-                    Write-Status "READY_TO_RUN mem=${mem}MiB streak=20/20 free_gb=$(Free-GB-C)"
-                    break
-                }
-            } else {
-                if ($freeStreak -gt 0) { Write-Status "STREAK_RESET mem=${mem}MiB" }
-                $freeStreak = 0
-            }
-        }
+    while (-not (Test-Path $waitFile)) {
         Start-Sleep -Seconds 30
     }
+    Wait-GpuFree 20 "INITIAL"
 
     $tRunStart = Get-Date
     Set-Location $repo
     $outRoot = "$repo\resultados\bloque1"
     New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
 
-    # --- PASO 1: loom-moe completo (si bloque1 no llegó a correrlo) ---
+    # --- PASO 1: loom-moe completo (con reanudación automática y 1 reintento) ---
     $loomDir = "$outRoot\loom_moe_48e_s101"
-    $elapsedMin = ((Get-Date) - $tRunStart).TotalMinutes
     if (-not (Test-Path "$loomDir\resumen.json")) {
-        if ($elapsedMin -lt 340 -and (Has-Enough-Disk "loom_moe_full")) {
-            Write-Status "START_LOOM_MOE_FULL elapsed=$([math]::Round($elapsedMin,1))min free_gb=$(Free-GB-C)"
-            $rc = Invoke-Logged "`"$py`" experimentos\loom_moe\train.py --core-experts 48 --micro-batch 16 --semilla 101 --salida `"$loomDir`""
+        if (Has-Enough-Disk "loom_moe_full") {
+            Write-Status "START_LOOM_MOE_FULL free_gb=$(Free-GB-C)"
+            $cmdLoom = "`"$py`" experimentos\loom_moe\train.py --core-experts 48 --micro-batch 16 --semilla 101 --reanudar --guardar-cada-seg 900 --guardar-cada-pasos 500 --salida `"$loomDir`""
+            $rc = Invoke-TrainWithRetry "LOOM_MOE" $cmdLoom
             if ($rc -eq 0) {
                 Write-Status "TRAIN_DONE_LOOM_MOE_FULL"
                 $erc = Eval-Run $loomDir
@@ -116,13 +135,14 @@ try {
         Write-Status "EVAL_CHECK_LOOM_MOE rc=$erc"
     }
 
-    # --- PASO 2: moe-engram + morfobyte completo (solo si cabe dentro del tope de 8 h y disco >= 15 GB) ---
+    # --- PASO 2: moe-engram + morfobyte completo (sin corte de 340 min; solo disco y GPU libre) ---
     $morfoDir = "$outRoot\moe_engram_engram_morfobyte_s101"
-    $elapsedMin = ((Get-Date) - $tRunStart).TotalMinutes
     if (-not (Test-Path "$morfoDir\resumen.json")) {
-        if ($elapsedMin -lt 340 -and (Has-Enough-Disk "moe_engram_morfobyte_full")) {
-            Write-Status "START_MOE_ENGRAM_MORFOBYTE_FULL elapsed=$([math]::Round($elapsedMin,1))min free_gb=$(Free-GB-C)"
-            $rc = Invoke-Logged "`"$py`" experimentos\moe_engram\train.py --ngram-mode engram --morfobyte --micro-batch 16 --semilla 101 --salida `"$morfoDir`""
+        if (Has-Enough-Disk "moe_engram_morfobyte_full") {
+            Wait-GpuFree 4 "PRE_MORFO"
+            Write-Status "START_MOE_ENGRAM_MORFOBYTE_FULL free_gb=$(Free-GB-C)"
+            $cmdMorfo = "`"$py`" experimentos\moe_engram\train.py --ngram-mode engram --morfobyte --micro-batch 16 --semilla 101 --reanudar --guardar-cada-seg 900 --guardar-cada-pasos 500 --salida `"$morfoDir`""
+            $rc = Invoke-TrainWithRetry "MOE_ENGRAM_MORFOBYTE" $cmdMorfo
             if ($rc -eq 0) {
                 Write-Status "TRAIN_DONE_MOE_ENGRAM_MORFOBYTE_FULL"
                 $erc = Eval-Run $morfoDir
@@ -130,11 +150,11 @@ try {
             } else {
                 Write-Status "ERROR_MOE_ENGRAM_MORFOBYTE_FULL rc=$rc"
             }
-        } else {
-            Write-Status "SKIP_MORFOBYTE_TIME_OR_DISK elapsed=$([math]::Round($elapsedMin,1))min free_gb=$(Free-GB-C)"
         }
     } else {
         Write-Status "SKIP_MORFOBYTE_ALREADY_DONE"
+        $erc = Eval-Run $morfoDir
+        Write-Status "EVAL_CHECK_MORFOBYTE rc=$erc"
     }
 
     Write-Status "ALL_DONE_1B total_min=$([math]::Round(((Get-Date) - $tRunStart).TotalMinutes, 1))"

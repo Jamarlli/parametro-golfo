@@ -431,20 +431,49 @@ def main() -> None:
     out = args.salida
     if main_rank:
         out.mkdir(parents=True, exist_ok=True)
-    start, elapsed, resume = 0, 0.0, out / "resume.pt"
-    if resume.exists():
-        state = torch.load(resume, map_location="cpu", weights_only=True)
-        assert state["total"] == total, (
-            "el resume.pt es de otra ejecución; usa otra carpeta"
+    start, elapsed, resume, resume_prev = 0, 0.0, out / "resume.pt", out / "resume.prev.pt"
+    for cand in (resume, resume_prev):
+        if not cand.exists():
+            continue
+        try:
+            state = torch.load(cand, map_location="cpu", weights_only=False)
+            assert state["total"] == total, (
+                "el resume.pt es de otra ejecución; usa otra carpeta"
+            )
+            net.load_state_dict(state["model"])
+            saved_opts = state["opt"] if isinstance(state["opt"], list) else [state["opt"]]
+            for (opt_i, _), sd_i in zip(opts, saved_opts):
+                opt_i.load_state_dict(sd_i)
+            start, elapsed = state["step"], state["elapsed"]
+            if "torch_rng" in state:
+                torch.set_rng_state(state["torch_rng"].cpu())
+            if torch.cuda.is_available() and state.get("cuda_rng"):
+                torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda_rng"]])
+            print(f"[reanudar] retomado desde {cand.name} paso={start}", flush=True)
+            break
+        except Exception as exc:
+            print(f"[AVISO] fallo al cargar {cand.name}: {exc}", flush=True)
+
+    def _save_resume_rot(cur_done):
+        tmp = out / "resume.tmp.pt"
+        torch.save(
+            {
+                "model": net.state_dict(),
+                "opt": [opt_i.state_dict() for opt_i, _ in opts],
+                "step": cur_done,
+                "total": total,
+                "elapsed": elapsed + time.time() - t0,
+                "torch_rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            },
+            tmp,
         )
-        net.load_state_dict(state["model"])
-        saved_opts = state["opt"] if isinstance(state["opt"], list) else [state["opt"]]
-        for (opt_i, _), sd_i in zip(opts, saved_opts):
-            opt_i.load_state_dict(sd_i)
-        start, elapsed = state["step"], state["elapsed"]
+        if resume.exists():
+            os.replace(resume, resume_prev)
+        os.replace(tmp, resume)
 
     cuts = {round(total * f): round(f * 100) for f in CHECKPOINTS}
-    t0 = mark = time.time()
+    t0 = mark = last_resume_t = time.time()
     window, steps_in_window = torch.zeros((), device="cuda"), 0
 
     with open(
@@ -504,17 +533,13 @@ def main() -> None:
                 )
             if done in cuts and main_rank:
                 save_hf(net, out / f"ck_{cuts[done]:03d}", tok_path)
-                torch.save(
-                    {
-                        "model": net.state_dict(),
-                        "opt": [opt_i.state_dict() for opt_i, _ in opts],
-                        "step": done,
-                        "total": total,
-                        "elapsed": elapsed + time.time() - t0,
-                    },
-                    resume,
-                )
+                _save_resume_rot(done)
+                last_resume_t = time.time()
                 print("checkpoint", done * BATCH * CTX, flush=True)
+            elif main_rank and done < total and (time.time() - last_resume_t) >= 900:
+                _save_resume_rot(done)
+                last_resume_t = time.time()
+                print(f"[resume] guardado periódico paso={done}", flush=True)
 
     if main_rank:
         seconds = elapsed + time.time() - t0
