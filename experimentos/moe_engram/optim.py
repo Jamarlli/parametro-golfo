@@ -13,10 +13,11 @@ def ns5_matrix_flops(rows: int, cols: int, steps: int = 5) -> int:
 
 def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Tensor:
     a, b, c = (3.4445, -4.7750, 2.0315)
-    x = grad.bfloat16()
+    # Usar FP32 contiguo evita CUBLAS_STATUS_INTERNAL_ERROR en cublasGemmStridedBatchedEx (CUDA_R_16BF)
+    x = grad.float().contiguous()
     transposed = x.size(-2) > x.size(-1)
     if transposed:
-        x = x.transpose(-2, -1)
+        x = x.transpose(-2, -1).contiguous()
     norm = x.flatten(-2).norm(dim=-1, keepdim=True).unsqueeze(-1)
     x = x / (norm + 1e-7)
     for _ in range(steps):
