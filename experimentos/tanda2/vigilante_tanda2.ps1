@@ -18,7 +18,7 @@ $env:PYTHONIOENCODING = "utf-8"
 
 $logFile = "$base\logs\tanda2.log"
 $statusFile = "$base\logs\status_tanda2.txt"
-$waitFile = "C:\cola_torre\dory_imo.hecho"
+$waitFile = "C:\cola_torre\bloque1b.hecho"
 $doneFile = "C:\cola_torre\minigolfo2.hecho"
 
 function Write-Status([string]$msg) {
