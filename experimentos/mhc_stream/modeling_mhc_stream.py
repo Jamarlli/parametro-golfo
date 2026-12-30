@@ -39,7 +39,7 @@ class MHCStreamConfig(PretrainedConfig):
             use_cache=False,
             # Hiperparámetros de mHC
             num_streams=4,
-            sinkhorn_iters=6,
+            sinkhorn_iters=20,
             mhc_alpha_init=0.01,
         )
         super().__init__(**(defaults | kw))

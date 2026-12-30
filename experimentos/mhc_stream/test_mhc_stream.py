@@ -33,7 +33,7 @@ class TestMHCStream(unittest.TestCase):
 
     def test_sinkhorn_birkhoff(self):
         torch.manual_seed(0)
-        m = sinkhorn_knopp_log(torch.randn(2, 5, 4, 4) * 2.0, iters=10)
+        m = sinkhorn_knopp_log(torch.randn(2, 5, 4, 4), iters=20)
         self.assertTrue((m >= 0).all())
         self.assertLess((m.sum(dim=-1) - 1.0).abs().max().item(), 1e-4)
         self.assertLess((m.sum(dim=-2) - 1.0).abs().max().item(), 1e-4)

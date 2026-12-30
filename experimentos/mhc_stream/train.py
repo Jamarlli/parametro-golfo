@@ -173,7 +173,7 @@ def next_batch(row_iter, batch_size: int, device: torch.device):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--num-streams", type=int, default=4)
-    ap.add_argument("--sinkhorn-iters", type=int, default=6)
+    ap.add_argument("--sinkhorn-iters", type=int, default=20)
     ap.add_argument("--batch-rows", type=int, default=64)
     ap.add_argument("--micro-batch", type=int, default=16)
     ap.add_argument("--pasos", type=int, default=0)
