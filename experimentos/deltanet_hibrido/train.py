@@ -20,6 +20,14 @@ from huggingface_hub import hf_hub_download
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "moe_engram"))
 from optim import NorMuonAdamW  # noqa: E402
+from resume_utils import (  # noqa: E402
+    capture_rng_state,
+    cleanup_resume_checkpoints,
+    iter_rows_500k,
+    load_resume_checkpoint,
+    restore_rng_state,
+    save_resume_checkpoint,
+)
 
 from modeling_deltanet_hibrido import DeltaNetHibridoConfig, DeltaNetHibridoForCausalLM  # noqa: E402
 
@@ -186,6 +194,9 @@ def parse_args(argv=None):
     ap.add_argument("--salida", type=Path, required=True)
     ap.add_argument("--tokenizador", type=Path, default=TOKENIZADOR_OFICIAL)
     ap.add_argument("--sin-checkpoints", action="store_true")
+    ap.add_argument("--reanudar", action="store_true")
+    ap.add_argument("--guardar-cada-seg", type=int, default=900)
+    ap.add_argument("--guardar-cada-pasos", type=int, default=500)
     return ap.parse_args(argv)
 
 
@@ -235,16 +246,33 @@ def main(argv=None):
         for frac, nombre in CORTES_OFICIALES:
             cortes[max(1, int(round(frac * total_steps)))] = nombre
 
-    row_iter = _iter_rows_hf(REVISION_DATOS)
-    t0 = time.perf_counter()
+    start_step = 0
+    elapsed_prev = 0.0
     losses: list[float] = []
+    resume_state, resume_path = load_resume_checkpoint(args.salida)
+    if resume_state is not None:
+        if resume_state.get("full_steps") != full_steps or resume_state.get("batch_rows") != args.batch_rows:
+            raise ValueError(f"Checkpoint incompatible en {resume_path}")
+        model.load_state_dict(resume_state["model"], strict=True)
+        opt.load_state_dict(resume_state["opt"])
+        start_step = int(resume_state["step"])
+        elapsed_prev = float(resume_state.get("elapsed_s", 0.0))
+        losses = list(resume_state.get("losses_tail", []))[-50:]
+        restore_rng_state(resume_state.get("rng"))
+        print(f"[reanudar] retomando desde paso {start_step}/{total_steps} ({resume_path.name})", flush=True)
+
+    row_iter = iter_rows_500k(DATASET_OFICIAL, REVISION_DATOS, CTX_LEN, skip_rows=start_step * args.batch_rows)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    last_resume_save = t0
     amp_ctx = (
         torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
         if device.type == "cuda"
         else contextlib.nullcontext()
     )
 
-    for step in range(1, total_steps + 1):
+    for step in range(start_step + 1, total_steps + 1):
         lr_scale = cosine_lr_scale(step - 1, total_steps, warmup_steps, min_lr_ratio=0.1)
         opt.set_lr_scale(lr_scale)
 
@@ -262,37 +290,70 @@ def main(argv=None):
         opt.zero_grad()
         model.update_moe_balance(moe_gamma_schedule(step, total_steps))
         losses.append(step_loss)
+        if len(losses) > 50:
+            losses.pop(0)
 
         if step == 1 or step % 100 == 0 or step == total_steps:
-            dt = time.perf_counter() - t0
+            dt = elapsed_prev + (time.perf_counter() - t0)
             tok_s = (step * args.batch_rows * CTX_LEN) / max(dt, 1e-6)
-            ma50 = sum(losses[-50:]) / len(losses[-50:])
+            ma50 = sum(losses) / len(losses)
             print(
                 f"step {step:5d}/{total_steps} | loss={step_loss:.4f} ma50={ma50:.4f} "
                 f"| lr_s={lr_scale:.3f} | {tok_s:,.0f} tok/s | {dt/60:.1f} min",
                 flush=True,
             )
 
+        saved_cut = False
         if step in cortes:
             ck_name = cortes[step]
             print(f"[checkpoint] guardando {ck_name} en paso {step}...", flush=True)
             save_hf_checkpoint(model, args.salida / ck_name, args.tokenizador)
+            saved_cut = True
 
-    total_sec = time.perf_counter() - t0
-    ma50 = sum(losses[-50:]) / len(losses[-50:])
+        if not args.sin_checkpoints and step < total_steps and (
+            saved_cut
+            or (args.guardar_cada_pasos > 0 and step % args.guardar_cada_pasos == 0)
+            or (args.guardar_cada_seg > 0 and (time.perf_counter() - last_resume_save) >= args.guardar_cada_seg)
+        ):
+            save_resume_checkpoint(
+                args.salida,
+                {
+                    "step": step,
+                    "full_steps": full_steps,
+                    "batch_rows": args.batch_rows,
+                    "elapsed_s": elapsed_prev + (time.perf_counter() - t0),
+                    "losses_tail": list(losses),
+                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "opt": opt.state_dict(),
+                    "rng": capture_rng_state(),
+                },
+            )
+            last_resume_save = time.perf_counter()
+            print(f"  [resume] checkpoint guardado en paso {step}", flush=True)
+
+    total_sec = elapsed_prev + (time.perf_counter() - t0)
+    ma50 = sum(losses) / len(losses) if losses else 0.0
+    vram_gb = torch.cuda.max_memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
     resumen = {
         "modelo": "deltanet-hibrido",
         "chunk_size": cfg.deltanet_chunk_size,
         "attn_layers": list(cfg.attn_layers),
         "semilla": args.semilla,
+        "revision": REVISION_DATOS,
+        "filas_repetidas": max(0, total_steps * args.batch_rows - 500_000),
         "pasos": total_steps,
         "parcial": parcial,
-        "loss_final": losses[-1],
+        "loss_final": losses[-1] if losses else 0.0,
         "loss_ma50": ma50,
+        "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "segundos": round(total_sec, 1),
+        "horas_gpu": round(total_sec / 3600.0, 6),
+        "tokens_por_s": round(acct["tokens"] / max(total_sec, 1e-6), 1),
+        "vram_max_gb": round(vram_gb, 3),
         **acct,
     }
     (args.salida / "resumen.json").write_text(json.dumps(resumen, indent=2) + "\n", encoding="utf-8")
+    cleanup_resume_checkpoints(args.salida)
     print(f"[fin] loss_ma50={ma50:.4f} en {total_sec/60:.1f} min -> {args.salida}", flush=True)
 
 

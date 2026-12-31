@@ -76,3 +76,63 @@ def cleanup_resume_checkpoints(out_dir: Path) -> None:
                 p.unlink()
             except OSError:
                 pass
+
+
+def iter_rows_500k(
+    dataset_id: str,
+    revision: str,
+    ctx_len: int = 1000,
+    skip_rows: int = 0,
+    max_unique_rows: int = 500_000,
+):
+    """Itera estrictamente sobre las primeras `max_unique_rows` filas en orden secuencial, repitiendo en bucle.
+
+    Cumple la regla oficial de Minigolfo (máx. 500.000 filas distintas) y soporta `skip_rows`
+    instantáneo saltando shards y row-groups completos de Parquet al reanudar.
+    """
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+
+    paths = [
+        hf_hub_download(
+            dataset_id,
+            f"data/train-{shard:05d}-of-00004.parquet",
+            repo_type="dataset",
+            revision=revision,
+        )
+        for shard in range(4)
+    ]
+
+    pos_in_epoch = int(skip_rows) % int(max_unique_rows)
+    while True:
+        yielded_this_epoch = 0
+        rem = pos_in_epoch
+        for path in paths:
+            if yielded_this_epoch + rem >= max_unique_rows:
+                break
+            pf = pq.ParquetFile(path)
+            n_shard = pf.metadata.num_rows
+            if rem >= n_shard:
+                rem -= n_shard
+                yielded_this_epoch += n_shard
+                continue
+            for rg in range(pf.num_row_groups):
+                if yielded_this_epoch >= max_unique_rows:
+                    break
+                n_rg = pf.metadata.row_group(rg).num_rows
+                if rem >= n_rg:
+                    rem -= n_rg
+                    yielded_this_epoch += n_rg
+                    continue
+                tbl = pf.read_row_group(rg, columns=["tokens"])
+                col = tbl.column("tokens")
+                flat = col.combine_chunks().flatten().to_numpy(zero_copy_only=False)
+                arr = flat.reshape(len(col), -1)
+                start_idx = rem
+                yielded_this_epoch += rem
+                rem = 0
+                take = min(len(arr) - start_idx, max_unique_rows - yielded_this_epoch)
+                for row in arr[start_idx : start_idx + take]:
+                    yielded_this_epoch += 1
+                    yield np.asarray(row[: ctx_len + 1], dtype=np.int64)
+        pos_in_epoch = 0
